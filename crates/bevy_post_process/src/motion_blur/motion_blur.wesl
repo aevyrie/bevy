@@ -77,14 +77,16 @@ fn fragment(
 
         let sample_coords = vec2<i32>(sample_uv * texture_size);
 
+    // The off-screen `continue` above makes this control flow non-uniform, where WGSL forbids the
+    // implicit derivatives of `textureSample`. Both textures have a single mip level.
     @if(MULTISAMPLED)
         let sample_color = textureLoad(screen_texture, sample_coords, i32(sample_index));
     @else
-        let sample_color = textureSample(screen_texture, texture_sampler, sample_uv);
+        let sample_color = textureSampleLevel(screen_texture, texture_sampler, sample_uv, 0.0);
     @if(MULTISAMPLED)
         let sample_motion = textureLoad(motion_vectors, sample_coords, i32(sample_index)).rg;
     @else
-        let sample_motion = textureSample(motion_vectors, texture_sampler, sample_uv).rg;
+        let sample_motion = textureSampleLevel(motion_vectors, texture_sampler, sample_uv, 0.0).rg;
 
     @if(MULTISAMPLED)
         let sample_depth = textureLoad(depth, sample_coords, i32(sample_index)).x;
