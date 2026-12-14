@@ -38,6 +38,7 @@ use bevy_render::{
 };
 
 pub mod pipeline;
+mod gpu_timing; // TEMP-MB-TIMING
 
 /// A component that enables and configures motion blur when added to a camera.
 ///
@@ -174,6 +175,7 @@ impl Plugin for MotionBlurPlugin {
                 ),
             );
 
+        gpu_timing::install(render_app, &["fullscreen"]); // TEMP-MB-TIMING
         render_app.add_systems(
             Core3d,
             motion_blur.before(bloom).in_set(Core3dSystems::PostProcess),
@@ -194,6 +196,7 @@ pub fn motion_blur(
     pipeline_cache: Res<PipelineCache>,
     settings_uniforms: Res<ComponentUniforms<MotionBlurUniform>>,
     globals_buffer: Res<GlobalsBuffer>,
+    mb_timing: Option<Res<gpu_timing::MbTiming>>, // TEMP-MB-TIMING
     mut ctx: RenderContext,
 ) {
     let (view_target, pipeline_id, prepass_textures, depth, motion_blur_uniform, msaa) =
@@ -240,6 +243,7 @@ pub fn motion_blur(
         )),
     );
 
+    let mb_stamps = mb_timing.as_ref().and_then(|t| t.begin_frame(&mut ctx, post_process.source)); // TEMP-MB-TIMING
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
@@ -255,7 +259,7 @@ pub fn motion_blur(
             },
         })],
         depth_stencil_attachment: None,
-        timestamp_writes: None,
+        timestamp_writes: gpu_timing::tw(&mb_stamps, 0), // TEMP-MB-TIMING (was None)
         occlusion_query_set: None,
         multiview_mask: None,
     });
@@ -266,6 +270,8 @@ pub fn motion_blur(
     render_pass.draw(0..3, 0..1);
 
     pass_span.end(&mut render_pass);
+    drop(render_pass); // TEMP-MB-TIMING
+    if let Some(t) = &mb_timing { t.finish(mb_stamps); } // TEMP-MB-TIMING
 }
 
 fn prepare_view_depth_texture_usages_for_motion_blur(
