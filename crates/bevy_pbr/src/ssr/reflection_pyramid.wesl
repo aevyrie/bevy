@@ -20,7 +20,7 @@
 
 //!
 //! The first level also finds how far the blur of the hits in each tile reaches, for
-//! `tiles.wesl`. Its workgroups cover exactly one tile each.
+//! `ssr_tiles.wesl`. Its workgroups cover exactly one tile each.
 
 import package::ssr::common::{SSR_DEPTH_PRECISION, SSR_TILE_SIZE};
 
@@ -51,16 +51,25 @@ const MIN_RELATIVE_COVERAGE: f32 = 0.02;
 /// depth over one texel.
 const PLANE_TOLERANCE: f32 = 0.25;
 
-/// The 4x4 texels of the previous level that a texel is filtered from, by row.
+/// The 4x4 texels of the previous level that a texel is filtered from. Each column of
+/// a matrix is a row of texels.
 struct SourceTexels {
-    texels: array<vec2<i32>, 16>,
+    /// The coordinates of the columns and rows of texels, clamped to the texture.
+    x: vec4<f32>,
+    y: vec4<f32>,
     /// The fraction of each texel that was traced.
-    coverages: array<f32, 16>,
+    coverages: mat4x4<f32>,
     /// The depth of each texel's surface.
-    depths: array<f32, 16>,
+    depths: mat4x4<f32>,
     /// The coverage below which `depths` is unreliable.
     min_coverage: f32,
 }
+
+/// The offsets of a row or column of texels from the center of the source.
+const OFFSETS_FROM_CENTER: vec4<f32> = vec4(-1.5, -0.5, 0.5, 1.5);
+
+/// The weights of the tent filter along an axis.
+const TENT_WEIGHTS: vec4<f32> = vec4(0.125, 0.375, 0.375, 0.125);
 
 @compute
 @workgroup_size(WORKGROUP_SIZE, WORKGROUP_SIZE, 1)
@@ -100,45 +109,42 @@ fn downsample_reflection(global_id: vec3<u32>) {
     // Mip sizes round down, so map the center through UV, as the blur passes do.
     let center = (vec2<f32>(global_id.xy) + 0.5) * source_size / vec2<f32>(destination_size);
     let first_texel = floor(center - 1.5);
-    let last = vec2<i32>(source_size) - 1;
 
-    var source: SourceTexels;
-    var least_coverage = 1e9;
-    var most_coverage = 0.0;
-    // The least-squares fit of a plane to the depths.
-    var mean_depth = 0.0;
-    var gradient = vec2(0.0);
-    // Each gather returns 2x2 texels.
+    // Each gather returns 2x2 texels, from the bottom left and counterclockwise.
+    var coverage_quads: array<vec4<f32>, 4>;
+    var depth_quads: array<vec4<f32>, 4>;
     for (var quad = 0; quad < 4; quad += 1) {
-        let corner = vec2(quad & 1, quad >> 1u);
-        let uv = (first_texel + 1.0 + 2.0 * vec2<f32>(corner)) / source_size;
+        let uv = (first_texel + 1.0 + 2.0 * vec2<f32>(vec2(quad & 1, quad >> 1u))) / source_size;
         let coverages = textureGather(1, distance_source, linear_sampler, uv);
-        let depths = textureGather(3, distance_source, linear_sampler, uv) / max(coverages, vec4(1e-6));
-        let first = 2 * corner.x + 8 * corner.y;
-        for (var j = 0; j < 4; j += 1) {
-            // Gathers go around the 2x2 texels from the bottom left.
-            let i = first + array(4, 5, 1, 0)[j];
-            source.coverages[i] = coverages[j];
-            source.depths[i] = depths[j];
-        }
+        coverage_quads[quad] = coverages;
+        depth_quads[quad] = textureGather(3, distance_source, linear_sampler, uv) / max(coverages, vec4(1e-6));
     }
-    for (var i = 0; i < 16; i += 1) {
-        let depth = source.depths[i];
-        source.texels[i] = clamp(vec2<i32>(first_texel) + vec2(i % 4, i / 4), vec2(0), last);
-        least_coverage = min(least_coverage, source.coverages[i]);
-        most_coverage = max(most_coverage, source.coverages[i]);
-        mean_depth += depth / 16.0;
-        // 20 is the sum of the squared offsets along an axis.
-        gradient += offset_from_center(i) * depth / 20.0;
-    }
+    var source: SourceTexels;
+    let texel_offsets = vec4(0.0, 1.0, 2.0, 3.0);
+    source.x = clamp(first_texel.x + texel_offsets, vec4(0.0), vec4(source_size.x - 1.0));
+    source.y = clamp(first_texel.y + texel_offsets, vec4(0.0), vec4(source_size.y - 1.0));
+    source.coverages = quads_to_rows(coverage_quads);
+    source.depths = quads_to_rows(depth_quads);
+
+    let least_coverages = min(min(source.coverages[0], source.coverages[1]), min(source.coverages[2], source.coverages[3]));
+    let least_coverage = min(min(least_coverages.x, least_coverages.y), min(least_coverages.z, least_coverages.w));
+    let most_coverages = max(max(source.coverages[0], source.coverages[1]), max(source.coverages[2], source.coverages[3]));
+    let most_coverage = max(max(most_coverages.x, most_coverages.y), max(most_coverages.z, most_coverages.w));
     source.min_coverage = MIN_RELATIVE_COVERAGE * most_coverage;
 
+    // The least-squares fit of a plane to the depths. 20 is the sum of the squared
+    // offsets along an axis.
+    let column_sums = source.depths * vec4(1.0);
+    let row_sums = vec4(1.0) * source.depths;
+    let mean_depth = dot(column_sums, vec4(1.0)) / 16.0;
+    let gradient = vec2(dot(column_sums, OFFSETS_FROM_CENTER), dot(row_sums, OFFSETS_FROM_CENTER)) / 20.0;
     var nearest = -1e9;
     var furthest = 1e9;
-    for (var i = 0; i < 16; i += 1) {
-        let residual = source.depths[i] - mean_depth - dot(gradient, offset_from_center(i));
-        nearest = max(nearest, residual);
-        furthest = min(furthest, residual);
+    for (var row = 0; row < 4; row += 1) {
+        let residuals = source.depths[row] - mean_depth - gradient.x * OFFSETS_FROM_CENTER
+            - gradient.y * OFFSETS_FROM_CENTER[row];
+        nearest = max(nearest, max(max(residuals.x, residuals.y), max(residuals.z, residuals.w)));
+        furthest = min(furthest, min(min(residuals.x, residuals.y), min(residuals.z, residuals.w)));
     }
     // Most texels cover a single surface.
     let single_surface = least_coverage > source.min_coverage
@@ -154,96 +160,99 @@ fn downsample_reflection(global_id: vec3<u32>) {
             distance_sum += 0.25 * textureSampleLevel(distance_source, linear_sampler, uv, 0.0);
         }
     } else if (most_coverage > 0.0) {
-        let weights = furthest_surface_weights(&source);
-        for (var i = 0; i < 16; i += 1) {
-            let weight = weights[i] * tent_weight(i);
-            distance_sum += weight * textureLoad(distance_source, source.texels[i], 0);
-            reflection += weight * textureLoad(reflection_source, source.texels[i], 0);
+        let weights = furthest_surface_weights(source);
+        for (var row = 0; row < 4; row += 1) {
+            let row_weights = weights[row] * TENT_WEIGHTS * TENT_WEIGHTS[row];
+            for (var column = 0; column < 4; column += 1) {
+                let texel = vec2<i32>(vec2(source.x[column], source.y[row]));
+                distance_sum += row_weights[column] * textureLoad(distance_source, texel, 0);
+                reflection += row_weights[column] * textureLoad(reflection_source, texel, 0);
+            }
         }
     }
     textureStore(reflection_destination, global_id.xy, reflection);
     textureStore(distance_destination, global_id.xy, distance_sum);
 }
 
-/// The offset of a texel from the center of the source.
-fn offset_from_center(i: i32) -> vec2<f32> {
-    return vec2<f32>(vec2(i % 4, i / 4)) - 1.5;
-}
-
-/// The weight of a texel in the 4x4 tent filter.
-fn tent_weight(i: i32) -> f32 {
-    let inner = abs(offset_from_center(i)) < vec2(1.0);
-    let weight = select(vec2(0.125), vec2(0.375), inner);
-    return weight.x * weight.y;
+/// Rearranges 4 gathers of 2x2 texels into 4 rows.
+fn quads_to_rows(quads: array<vec4<f32>, 4>) -> mat4x4<f32> {
+    return mat4x4(
+        vec4(quads[0].wz, quads[1].wz),
+        vec4(quads[0].xy, quads[1].xy),
+        vec4(quads[2].wz, quads[3].wz),
+        vec4(quads[2].xy, quads[3].xy),
+    );
 }
 
 /// Weights each texel by whether it's on the furthest surface in the footprint, or
 /// behind its plane, rather than on one in front.
-fn furthest_surface_weights(source: ptr<function, SourceTexels>) -> array<f32, 16> {
-    let min_coverage = (*source).min_coverage;
-    var furthest = -1;
-    for (var i = 0; i < 16; i += 1) {
-        if ((*source).coverages[i] > min_coverage
-            && (furthest < 0 || (*source).depths[i] < (*source).depths[furthest])) {
-            furthest = i;
+///
+/// This only indexes matrices and vectors by loop counters, which unroll. Indexing them
+/// by anything else would move them out of registers, and take twice as long.
+fn furthest_surface_weights(source: SourceTexels) -> mat4x4<f32> {
+    // Find the furthest texel. The masks are 1 at its column and row.
+    var furthest_depth = 1e9;
+    var column_mask = vec4(0.0);
+    var row_mask = vec4(0.0);
+    for (var row = 0; row < 4; row += 1) {
+        let depths = select(vec4(1e9), source.depths[row], source.coverages[row] > vec4(source.min_coverage));
+        let least = min(min(depths.x, depths.y), min(depths.z, depths.w));
+        if (least < furthest_depth) {
+            furthest_depth = least;
+            // The first of any equal ones.
+            let is_least = depths == vec4(least);
+            column_mask = select(
+                select(select(vec4(0.0, 0.0, 0.0, 1.0), vec4(0.0, 0.0, 1.0, 0.0), is_least.z), vec4(0.0, 1.0, 0.0, 0.0), is_least.y),
+                vec4(1.0, 0.0, 0.0, 0.0),
+                is_least.x,
+            );
+            row_mask = select(vec4(0.0), vec4(1.0), vec4(row) == vec4(0, 1, 2, 3));
         }
     }
-    let furthest_texel = (*source).texels[furthest];
-    let furthest_depth = (*source).depths[furthest];
-    var coverage = 0.0;
-    for (var i = 0; i < 16; i += 1) {
-        coverage += (*source).coverages[i];
-    }
+    let x_offsets = source.x - dot(source.x, column_mask);
+    let y_offsets = source.y - dot(source.y, row_mask);
 
     // Find the plane of that surface. Two neighbors give its gradient along an axis,
     // unless one of them is on another surface. So try every pair in the furthest
     // texel's row and column, and keep the gradient that the most texels agree with.
-    let row = furthest / 4 * 4;
-    let column = furthest % 4;
+    let row_depths = source.depths * row_mask;
+    let column_depths = column_mask * source.depths;
+    let row_reliable = source.coverages * row_mask > vec4(source.min_coverage);
+    let column_reliable = column_mask * source.coverages > vec4(source.min_coverage);
+    let x_reliable = row_reliable.xyz & row_reliable.yzw;
+    let y_reliable = column_reliable.xyz & column_reliable.yzw;
+    let x_gradients = select(vec3(0.0), row_depths.yzw - row_depths.xyz, x_reliable);
+    let y_gradients = select(vec3(0.0), column_depths.yzw - column_depths.xyz, y_reliable);
+    let found_pair = any(x_reliable | y_reliable);
+    let coverage = dot(source.coverages * vec4(1.0), vec4(1.0));
+
     var gradient = vec2(0.0);
     var best_score = -1.0;
-    var found_pair = false;
-    for (var candidate = 0; candidate < 9; candidate += 1) {
-        let a = vec2(row + candidate % 3, column + 4 * (candidate / 3));
-        let b = a + vec2(1, 4);
-        let is_reliable = min(
-            vec2((*source).coverages[a.x], (*source).coverages[a.y]),
-            vec2((*source).coverages[b.x], (*source).coverages[b.y]),
-        ) > vec2(min_coverage);
-        found_pair = found_pair || any(is_reliable);
-        let candidate_gradient = select(
-            vec2(0.0),
-            vec2(
-                (*source).depths[b.x] - (*source).depths[a.x],
-                (*source).depths[b.y] - (*source).depths[a.y],
-            ),
-            is_reliable,
-        );
-        let tolerance = max(
-            PLANE_TOLERANCE * length(candidate_gradient) + 0.5 * SSR_DEPTH_PRECISION * abs(furthest_depth),
-            1e-10,
-        );
-        var score = 0.0;
-        for (var i = 0; i < 16; i += 1) {
-            let offset = vec2<f32>((*source).texels[i] - furthest_texel);
-            let residual = (*source).depths[i] - furthest_depth - dot(candidate_gradient, offset);
-            score += (*source).coverages[i] * saturate(2.0 - abs(residual) / tolerance);
-        }
-        // Between equal ones, prefer the flattest, which rejects the most.
-        score -= 1e-3 * coverage * length(candidate_gradient) / max(abs(furthest_depth), 1e-6);
-        if (score > best_score) {
-            best_score = score;
-            gradient = candidate_gradient;
+    for (var i = 0; i < 3; i += 1) {
+        for (var j = 0; j < 3; j += 1) {
+            let candidate = vec2(x_gradients[i], y_gradients[j]);
+            let steepness = length(candidate);
+            let tolerance = max(PLANE_TOLERANCE * steepness + 0.5 * SSR_DEPTH_PRECISION * abs(furthest_depth), 1e-10);
+            var score = 0.0;
+            for (var row = 0; row < 4; row += 1) {
+                let residuals = source.depths[row] - furthest_depth - candidate.x * x_offsets - candidate.y * y_offsets[row];
+                score += dot(source.coverages[row], saturate(2.0 - abs(residuals) / tolerance));
+            }
+            // Between equal ones, prefer the flattest, which rejects the most.
+            score -= 1e-3 * coverage * steepness / max(abs(furthest_depth), 1e-6);
+            if (score > best_score) {
+                best_score = score;
+                gradient = candidate;
+            }
         }
     }
 
     let tolerance = max(max(length(gradient), SSR_DEPTH_PRECISION * abs(furthest_depth)), 1e-10);
-    var weights: array<f32, 16>;
-    for (var i = 0; i < 16; i += 1) {
-        let offset = vec2<f32>((*source).texels[i] - furthest_texel);
-        let in_front = (*source).depths[i] - furthest_depth - dot(gradient, offset);
+    var weights: mat4x4<f32>;
+    for (var row = 0; row < 4; row += 1) {
+        let in_front = source.depths[row] - furthest_depth - gradient.x * x_offsets - gradient.y * y_offsets[row];
         // Without any pair of neighbors, the plane is unknown, so keep everything.
-        weights[i] = select(1.0, saturate(2.0 - in_front / tolerance), found_pair);
+        weights[row] = select(vec4(1.0), saturate(2.0 - in_front / tolerance), found_pair);
     }
     return weights;
 }
