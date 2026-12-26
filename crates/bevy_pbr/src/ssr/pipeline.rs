@@ -349,26 +349,29 @@ impl ScreenSpaceReflectionsPipeline {
 pub struct SsrDepthPyramidPipelines {
     pub(super) first_layout: BindGroupLayoutDescriptor,
     pub(super) downsample_layout: BindGroupLayoutDescriptor,
-    /// Downsamples the depth prepass to mip level 0.
+    /// Downsamples the depth prepass to the first 4 mip levels.
     pub(super) first: CachedComputePipelineId,
-    /// Downsamples a mip level to the next.
+    /// Downsamples the last of those to the other 4.
     pub(super) downsample: CachedComputePipelineId,
 }
 
-/// The pipeline of `reflection_pyramid.wesl`.
+/// The pipelines of `reflection_pyramid.wesl`.
 #[derive(Resource)]
-pub struct SsrReflectionPyramidPipeline {
+pub struct SsrReflectionPyramidPipelines {
+    pub(super) first_layout: BindGroupLayoutDescriptor,
     pub(super) layout: BindGroupLayoutDescriptor,
-    pub(super) id: CachedComputePipelineId,
+    /// Downsamples mip level 0 to level 1, and finds the maximum reach per tile.
+    pub(super) first: CachedComputePipelineId,
+    /// Downsamples any further mip level to the next.
+    pub(super) downsample: CachedComputePipelineId,
 }
 
 /// The pipelines of `tiles.wesl`.
 #[derive(Resource)]
 pub struct SsrTilePipelines {
     pub(super) layout: BindGroupLayoutDescriptor,
-    /// Computes the maximum reach per tile, then dilates it along rows and then
-    /// columns.
-    pub(super) ids: [CachedComputePipelineId; 3],
+    /// Dilates the maximum reach per tile along rows, and then along columns.
+    pub(super) ids: [CachedComputePipelineId; 2],
 }
 
 pub(super) fn init_screen_space_reflections_pipeline(
@@ -428,38 +431,31 @@ pub(super) fn init_ssr_depth_pyramid_pipelines(
     asset_server: Res<AssetServer>,
     pipeline_cache: Res<PipelineCache>,
 ) {
-    let first_layout = BindGroupLayoutDescriptor::new(
-        "SSR depth pyramid first level bind group layout",
-        &BindGroupLayoutEntries::sequential(
-            ShaderStages::COMPUTE,
-            (
-                binding_types::texture_depth_2d(),
-                binding_types::texture_storage_2d(
-                    TextureFormat::R32Float,
-                    StorageTextureAccess::WriteOnly,
-                ),
+    let destination =
+        binding_types::texture_storage_2d(TextureFormat::R32Float, StorageTextureAccess::WriteOnly);
+    let layout = |label: &'static str, source| {
+        BindGroupLayoutDescriptor::new(
+            label,
+            &BindGroupLayoutEntries::sequential(
+                ShaderStages::COMPUTE,
+                (source, destination, destination, destination, destination),
             ),
-        ),
+        )
+    };
+    let first_layout = layout(
+        "SSR depth pyramid first levels bind group layout",
+        binding_types::texture_depth_2d(),
     );
-    let downsample_layout = BindGroupLayoutDescriptor::new(
+    let downsample_layout = layout(
         "SSR depth pyramid downsample bind group layout",
-        &BindGroupLayoutEntries::sequential(
-            ShaderStages::COMPUTE,
-            (
-                binding_types::texture_2d(TextureSampleType::Float { filterable: false }),
-                binding_types::texture_storage_2d(
-                    TextureFormat::R32Float,
-                    StorageTextureAccess::WriteOnly,
-                ),
-            ),
-        ),
+        binding_types::texture_2d(TextureSampleType::Float { filterable: false }),
     );
     let shader = load_embedded_asset!(asset_server.as_ref(), "depth_pyramid.wesl");
     let first = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
-        label: Some("SSR depth pyramid first level pipeline".into()),
+        label: Some("SSR depth pyramid first levels pipeline".into()),
         layout: vec![first_layout.clone()],
         shader: shader.clone(),
-        shader_defs: vec!["FIRST_LEVEL".into()],
+        shader_defs: vec!["FIRST_LEVELS".into()],
         ..default()
     });
     let downsample = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
@@ -477,38 +473,52 @@ pub(super) fn init_ssr_depth_pyramid_pipelines(
     });
 }
 
-pub(super) fn init_ssr_reflection_pyramid_pipeline(
+pub(super) fn init_ssr_reflection_pyramid_pipelines(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     pipeline_cache: Res<PipelineCache>,
 ) {
-    let layout = BindGroupLayoutDescriptor::new(
-        "SSR reflection pyramid bind group layout",
-        &BindGroupLayoutEntries::sequential(
-            ShaderStages::COMPUTE,
-            (
-                binding_types::texture_2d(TextureSampleType::Float { filterable: true }),
-                binding_types::texture_storage_2d(
-                    SSR_REFLECTION_PYRAMID_FORMAT,
-                    StorageTextureAccess::WriteOnly,
-                ),
-                binding_types::texture_2d(TextureSampleType::Float { filterable: true }),
-                binding_types::texture_storage_2d(
-                    SSR_REFLECTION_PYRAMID_FORMAT,
-                    StorageTextureAccess::WriteOnly,
-                ),
-                binding_types::sampler(SamplerBindingType::Filtering),
-            ),
+    let source = binding_types::texture_2d(TextureSampleType::Float { filterable: true });
+    let destination =
+        |format| binding_types::texture_storage_2d(format, StorageTextureAccess::WriteOnly);
+    let pyramid_destination = destination(SSR_REFLECTION_PYRAMID_FORMAT);
+    let layout_entries = DynamicBindGroupLayoutEntries::sequential(
+        ShaderStages::COMPUTE,
+        (
+            source,
+            pyramid_destination,
+            source,
+            pyramid_destination,
+            binding_types::sampler(SamplerBindingType::Filtering),
         ),
     );
-    let id = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+    let layout =
+        BindGroupLayoutDescriptor::new("SSR reflection pyramid bind group layout", &layout_entries);
+    let first_layout = BindGroupLayoutDescriptor::new(
+        "SSR reflection pyramid first level bind group layout",
+        &layout_entries.extend_sequential((destination(TextureFormat::R32Float),)),
+    );
+    let shader = load_embedded_asset!(asset_server.as_ref(), "reflection_pyramid.wesl");
+    let first = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+        label: Some("SSR reflection pyramid first level pipeline".into()),
+        layout: vec![first_layout.clone()],
+        shader: shader.clone(),
+        shader_defs: vec!["FIRST_LEVEL".into()],
+        ..default()
+    });
+    let downsample = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
         label: Some("SSR reflection pyramid pipeline".into()),
         layout: vec![layout.clone()],
-        shader: load_embedded_asset!(asset_server.as_ref(), "reflection_pyramid.wesl"),
+        shader,
         ..default()
     });
 
-    commands.insert_resource(SsrReflectionPyramidPipeline { layout, id });
+    commands.insert_resource(SsrReflectionPyramidPipelines {
+        first_layout,
+        layout,
+        first,
+        downsample,
+    });
 }
 
 pub(super) fn init_ssr_tile_pipelines(
@@ -530,7 +540,7 @@ pub(super) fn init_ssr_tile_pipelines(
         ),
     );
     let shader = load_embedded_asset!(asset_server.as_ref(), "tiles.wesl");
-    let ids = ["tile_max", "tile_dilate_x", "tile_dilate_y"].map(|entry| {
+    let ids = ["tile_dilate_x", "tile_dilate_y"].map(|entry| {
         pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
             label: Some(format!("SSR {entry} pipeline").into()),
             layout: vec![layout.clone()],

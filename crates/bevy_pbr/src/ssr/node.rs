@@ -19,7 +19,7 @@ use bevy_utils::prelude::default;
 
 use super::{
     pipeline::{
-        SsrBindings, SsrDepthPyramidPipelines, SsrReflectionPyramidPipeline, SsrTilePipelines,
+        SsrBindings, SsrDepthPyramidPipelines, SsrReflectionPyramidPipelines, SsrTilePipelines,
     },
     ScreenSpaceReflectionsBlurPipelineIds, ScreenSpaceReflectionsPass,
     ScreenSpaceReflectionsPipeline, ScreenSpaceReflectionsPipelineId,
@@ -46,7 +46,7 @@ pub fn screen_space_reflections(
     pipeline_cache: Res<PipelineCache>,
     ssr_pipeline: Res<ScreenSpaceReflectionsPipeline>,
     depth_pyramid_pipelines: Res<SsrDepthPyramidPipelines>,
-    reflection_pyramid_pipeline: Res<SsrReflectionPyramidPipeline>,
+    reflection_pyramid_pipelines: Res<SsrReflectionPyramidPipelines>,
     tile_pipelines: Res<SsrTilePipelines>,
     bluenoise: Res<Bluenoise>,
     render_images: Res<RenderAssets<GpuImage>>,
@@ -94,7 +94,7 @@ pub fn screen_space_reflections(
             blur_textures?,
             blur_pipeline_ids?,
             &pipeline_cache,
-            &reflection_pyramid_pipeline,
+            &reflection_pyramid_pipelines,
             &tile_pipelines,
         )
     };
@@ -211,16 +211,13 @@ impl<'a> DepthPyramidPass<'a> {
                 pyramid,
                 bind_groups,
             } = self.depth_pyramid;
-            for (mip, (bind_group, &size)) in bind_groups.iter().zip(&pyramid.mip_sizes).enumerate()
-            {
-                pass.set_pipeline(if mip == 0 {
-                    self.first_pipeline
-                } else {
-                    self.downsample_pipeline
-                });
-                pass.set_bind_group(0, bind_group, &[]);
-                dispatch(pass, size);
-            }
+            let [first, downsample] = bind_groups;
+            pass.set_pipeline(self.first_pipeline);
+            pass.set_bind_group(0, first, &[]);
+            dispatch(pass, pyramid.mip_sizes[0]);
+            pass.set_pipeline(self.downsample_pipeline);
+            pass.set_bind_group(0, downsample, &[]);
+            dispatch(pass, pyramid.mip_sizes[4]);
         });
     }
 }
@@ -248,9 +245,12 @@ impl<'a> TracePass<'a> {
 /// Blurs the traced reflections, in approximate mode.
 struct BlurPasses<'a> {
     textures: &'a ViewScreenSpaceReflectionsBlurTextures,
+    /// Builds mip level 1 of the pyramids, and finds the maximum reach per tile.
+    first_pyramid_pipeline: &'a ComputePipeline,
+    /// Builds the other mip levels.
     pyramid_pipeline: &'a ComputePipeline,
     /// One for each of the `tile_bind_groups`.
-    tile_pipelines: [&'a ComputePipeline; 3],
+    tile_pipelines: [&'a ComputePipeline; 2],
     far_pipeline: &'a RenderPipeline,
     wide_pipeline: &'a RenderPipeline,
     pipeline: &'a RenderPipeline,
@@ -262,16 +262,16 @@ impl<'a> BlurPasses<'a> {
         textures: &'a ViewScreenSpaceReflectionsBlurTextures,
         pipeline_ids: &ScreenSpaceReflectionsBlurPipelineIds,
         pipeline_cache: &'a PipelineCache,
-        pyramid_pipeline: &SsrReflectionPyramidPipeline,
+        pyramid_pipelines: &SsrReflectionPyramidPipelines,
         tile_pipelines: &SsrTilePipelines,
     ) -> Option<Self> {
         let [far, wide, blur] = **pipeline_ids;
-        let [max, dilate_x, dilate_y] = tile_pipelines.ids;
+        let [dilate_x, dilate_y] = tile_pipelines.ids;
         Some(Self {
             textures,
-            pyramid_pipeline: pipeline_cache.get_compute_pipeline(pyramid_pipeline.id)?,
+            first_pyramid_pipeline: pipeline_cache.get_compute_pipeline(pyramid_pipelines.first)?,
+            pyramid_pipeline: pipeline_cache.get_compute_pipeline(pyramid_pipelines.downsample)?,
             tile_pipelines: [
-                pipeline_cache.get_compute_pipeline(max)?,
                 pipeline_cache.get_compute_pipeline(dilate_x)?,
                 pipeline_cache.get_compute_pipeline(dilate_y)?,
             ],
@@ -286,14 +286,26 @@ impl<'a> BlurPasses<'a> {
     fn build_pyramids(&self, ctx: &mut RenderContext) {
         let textures = self.textures;
         run_compute_pass(ctx, "ssr_reflection_pyramid", |pass| {
-            pass.set_pipeline(self.pyramid_pipeline);
-            for (bind_group, &size) in textures
+            for (index, (bind_group, &size)) in textures
                 .bind_groups
                 .iter()
                 .zip(&textures.reflection.mip_sizes[1..])
+                .enumerate()
             {
-                pass.set_bind_group(0, bind_group, &[]);
-                dispatch(pass, size);
+                if index == 0 {
+                    // Each workgroup covers a tile.
+                    pass.set_pipeline(self.first_pyramid_pipeline);
+                    pass.set_bind_group(0, bind_group, &[]);
+                    pass.dispatch_workgroups(
+                        textures.tile_count.width,
+                        textures.tile_count.height,
+                        1,
+                    );
+                } else {
+                    pass.set_pipeline(self.pyramid_pipeline);
+                    pass.set_bind_group(0, bind_group, &[]);
+                    dispatch(pass, size);
+                }
             }
             for (pipeline, bind_group) in self.tile_pipelines.iter().zip(&textures.tile_bind_groups)
             {

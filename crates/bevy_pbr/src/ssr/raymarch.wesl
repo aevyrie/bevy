@@ -639,15 +639,6 @@ fn depth_ray_march_march_linear_impl(
 @if(DEPTH_PYRAMID_RAYMARCH)
 @group(2) @binding(5) var depth_pyramid: texture_2d<f32>;
 
-/// Returns the size of a level of the pyramid.
-@if(DEPTH_PYRAMID_RAYMARCH)
-fn hiz_level_size(level: u32) -> vec2<i32> {
-    if (level == 0u) {
-        return vec2<i32>(textureDimensions(depth_prepass_texture));
-    }
-    return vec2<i32>(textureDimensions(depth_pyramid, level - 1u));
-}
-
 /// Returns the nearest depth in a cell.
 @if(DEPTH_PYRAMID_RAYMARCH)
 fn hiz_cell_depth(cell: vec2<i32>, level: u32) -> f32 {
@@ -664,9 +655,9 @@ fn hiz_cell_depth(cell: vec2<i32>, level: u32) -> f32 {
 /// exactly on a cell boundary is considered to be in the cell it's heading
 /// into.
 @if(DEPTH_PYRAMID_RAYMARCH)
-fn hiz_cell(p_px: vec2<f32>, dir_sign: vec2<f32>, cell_size: f32, level_dims: vec2<i32>) -> vec2<i32> {
-    let cell = vec2<i32>(floor((p_px + dir_sign * 0.01) / cell_size));
-    return clamp(cell, vec2(0), level_dims - 1);
+fn hiz_cell(p_px: vec2<f32>, dir_sign: vec2<f32>, cell_size: f32, screen_px: vec2<f32>) -> vec2<i32> {
+    let nudged_px = clamp(p_px + dir_sign * 0.01, vec2(0.0), screen_px - 1.0);
+    return vec2<i32>(nudged_px / cell_size);
 }
 
 /// Returns the `t` at which the ray leaves the given cell.
@@ -676,14 +667,8 @@ fn hiz_cell_exit_t(
     delta_px: vec2<f32>,
     cell: vec2<i32>,
     cell_size: f32,
-    level_dims: vec2<i32>,
-    screen_px: vec2<f32>,
 ) -> f32 {
-    let low = vec2<f32>(cell) * cell_size;
-    // The last cell in each row and column extends to the edge of the screen,
-    // matching how the pyramid is built for non-power-of-two sizes.
-    let high = select(vec2<f32>(cell + 1) * cell_size, screen_px, cell >= level_dims - 1);
-    let boundary = select(low, high, delta_px > vec2(0.0));
+    let boundary = (vec2<f32>(cell) + step(vec2(0.0), delta_px)) * cell_size;
 
     var exit_t = 3.4e38;
     if (delta_px.x != 0.0) {
@@ -720,12 +705,12 @@ fn hiz_finest_level(traveled_px: f32) -> u32 {
 fn hiz_trace(
     start_px: vec2<f32>,
     delta_px: vec2<f32>,
+    screen_px: vec2<f32>,
     start_z: f32,
     delta_z: f32,
     t: ptr<function, f32>,
     steps_left: ptr<function, u32>,
 ) -> bool {
-    let screen_px = vec2<f32>(hiz_level_size(0u));
     let max_level = textureNumLevels(depth_pyramid);
     let dir_sign = sign(delta_px);
     // Enough `t` to move a hundredth of a pixel, so that the ray always makes
@@ -741,15 +726,10 @@ fn hiz_trace(
         let enter_z = start_z + delta_z * *t;
 
         let cell_size = f32(1u << level);
-        let level_dims = hiz_level_size(level);
-        let cell = hiz_cell(p_px, dir_sign, cell_size, level_dims);
+        let cell = hiz_cell(p_px, dir_sign, cell_size, screen_px);
         let cell_depth = hiz_cell_depth(cell, level);
 
-        let exit_t = clamp(
-            hiz_cell_exit_t(start_px, delta_px, cell, cell_size, level_dims, screen_px),
-            *t,
-            1.0,
-        );
+        let exit_t = clamp(hiz_cell_exit_t(start_px, delta_px, cell, cell_size), *t, 1.0);
         let exit_z = start_z + delta_z * exit_t;
 
         if (min(enter_z, exit_z) >= cell_depth) {
@@ -801,15 +781,14 @@ fn depth_ray_march_march_with_skip(raymarch: ptr<function, DepthRayMarch>) -> De
 
     // Start past the pixel the ray begins in, so that it doesn't stop on the
     // surface it's reflecting off.
-    let level_0_dims = hiz_level_size(0u);
     let dir_sign = sign(delta_px);
-    let start_cell = hiz_cell(start_px, dir_sign, 1.0, level_0_dims);
-    var t = hiz_cell_exit_t(start_px, delta_px, start_cell, 1.0, level_0_dims, screen_px);
+    let start_cell = hiz_cell(start_px, dir_sign, 1.0, screen_px);
+    var t = hiz_cell_exit_t(start_px, delta_px, start_cell, 1.0);
     var steps_left = (*raymarch).depth_pyramid_max_steps;
     let delta_z = ray_end_cs.z - ray_start_cs.z;
 
     for (var candidate = 0u; candidate <= HIZ_MAX_CANDIDATES; candidate += 1u) {
-        let found = hiz_trace(start_px, delta_px, ray_start_cs.z, delta_z, &t, &steps_left);
+        let found = hiz_trace(start_px, delta_px, screen_px, ray_start_cs.z, delta_z, &t, &steps_left);
         if (!found && t >= 1.0) {
             // The rest of the ray stays in front of the depth buffer.
             return DepthRayMarchResult(false, 1.0, ray_end_uv, 0.0, 0.0);

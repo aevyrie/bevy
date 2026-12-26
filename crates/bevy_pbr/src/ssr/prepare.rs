@@ -12,9 +12,9 @@ use bevy_ecs::{
 };
 use bevy_render::{
     render_resource::{
-        BindGroup, BindGroupEntries, DynamicUniformBuffer, Extent3d, PipelineCache,
-        TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
-        TextureViewDescriptor,
+        BindGroup, BindGroupEntries, DynamicBindGroupEntries, DynamicUniformBuffer, Extent3d,
+        PipelineCache, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+        TextureView, TextureViewDescriptor,
     },
     renderer::{RenderDevice, RenderQueue},
     texture::{CachedTexture, TextureCache},
@@ -24,7 +24,7 @@ use bevy_utils::prelude::default;
 
 use super::{
     pipeline::{
-        SsrDepthPyramidPipelines, SsrReflectionPyramidPipeline, SsrTilePipelines,
+        SsrDepthPyramidPipelines, SsrReflectionPyramidPipelines, SsrTilePipelines,
         SSR_REFLECTION_PYRAMID_FORMAT, SSR_TRACE_TEXTURE_FORMAT,
     },
     ScreenSpaceReflectionsPipeline, ScreenSpaceReflectionsUniform,
@@ -62,9 +62,9 @@ pub struct ViewScreenSpaceReflectionsTraceTexture(pub CachedTexture);
 #[derive(Component)]
 pub struct ViewScreenSpaceReflectionsDepthPyramid {
     pub(super) pyramid: SsrPyramid,
-    /// One bind group per mip level, which produces that level from the
-    /// previous one (or, for the first, from the depth prepass).
-    pub(super) bind_groups: Vec<BindGroup>,
+    /// The bind groups that build the first 4 mip levels from the depth prepass,
+    /// and the other 4 from the last of those.
+    pub(super) bind_groups: [BindGroup; 2],
 }
 
 /// The textures that [`ScreenSpaceReflectionsMode::Approximate`] blurs
@@ -85,14 +85,14 @@ pub struct ViewScreenSpaceReflectionsBlurTextures {
     /// (A). See `reflection_pyramid.wesl` for how each is premultiplied.
     pub(super) distance: SsrPyramid,
     /// One bind group per mip level after the first, which downsamples the
-    /// previous one.
+    /// previous one. The first of them also computes the maximum reach per tile.
     pub(super) bind_groups: Vec<BindGroup>,
     /// How far the blur reaches into each tile of the trace texture, squared;
     /// see `tiles.wesl`.
     pub(super) tile_reach: TextureView,
-    /// The bind groups that compute the maximum reach per tile, then dilate it
-    /// along rows and then columns.
-    pub(super) tile_bind_groups: [BindGroup; 3],
+    /// The bind groups that dilate the maximum reach per tile along rows, and then
+    /// along columns.
+    pub(super) tile_bind_groups: [BindGroup; 2],
     /// The size of the tile textures.
     pub(super) tile_count: Extent3d,
     /// The output of the blur pass, at the trace resolution; see
@@ -162,6 +162,10 @@ impl SsrPyramid {
 /// `SSR_TILE_SIZE` in `common.wesl`.
 const SSR_TILE_SIZE: u32 = 16;
 
+/// The number of mip levels in the depth pyramid. `depth_pyramid.wesl` builds 4 at a
+/// time.
+const SSR_DEPTH_PYRAMID_MIPS: u32 = 8;
+
 /// The maximum number of mip levels in the reflection and distance pyramids.
 /// Must match `SSR_MAX_PYRAMID_LEVELS` in `common.wesl`.
 const SSR_REFLECTION_PYRAMID_MIPS: u32 = 8;
@@ -227,18 +231,20 @@ pub(super) fn prepare_ssr_depth_pyramids(
         // The pyramid covers the whole depth texture, which can be larger than
         // the view's viewport. It starts at half that size, because rays read
         // the depth texture itself at full resolution.
+        //
+        // Pad it so that every mip level is exactly half the size of the previous
+        // one.
+        let depth_size = div_ceil(depth.texture.texture.size(), 1 << SSR_DEPTH_PYRAMID_MIPS);
+        let padded_size = |length| length << (SSR_DEPTH_PYRAMID_MIPS - 1);
         let size = Extent3d {
+            width: padded_size(depth_size.width),
+            height: padded_size(depth_size.height),
             depth_or_array_layers: 1,
-            ..depth
-                .texture
-                .texture
-                .size()
-                .mip_level_size(1, TextureDimension::D2)
         };
         let pyramid = SsrPyramid::new(
             &render_device,
             &mut texture_cache,
-            u32::MAX,
+            SSR_DEPTH_PYRAMID_MIPS,
             texture_descriptor(
                 "ssr_depth_pyramid",
                 size,
@@ -247,23 +253,19 @@ pub(super) fn prepare_ssr_depth_pyramids(
             ),
         );
 
-        let mip_views = &pyramid.mip_views;
-        let first_bind_group = render_device.create_bind_group(
-            "ssr_depth_pyramid_first_bind_group",
-            &pipeline_cache.get_bind_group_layout(&pipelines.first_layout),
-            &BindGroupEntries::sequential((depth_view, &mip_views[0])),
-        );
-        let downsample_layout = pipeline_cache.get_bind_group_layout(&pipelines.downsample_layout);
-        let downsample_bind_groups = mip_views.windows(2).map(|mips| {
+        let mips = &pyramid.mip_views;
+        let bind_groups = [
+            render_device.create_bind_group(
+                "ssr_depth_pyramid_first_bind_group",
+                &pipeline_cache.get_bind_group_layout(&pipelines.first_layout),
+                &BindGroupEntries::sequential((depth_view, &mips[0], &mips[1], &mips[2], &mips[3])),
+            ),
             render_device.create_bind_group(
                 "ssr_depth_pyramid_downsample_bind_group",
-                &downsample_layout,
-                &BindGroupEntries::sequential((&mips[0], &mips[1])),
-            )
-        });
-        let bind_groups = core::iter::once(first_bind_group)
-            .chain(downsample_bind_groups)
-            .collect();
+                &pipeline_cache.get_bind_group_layout(&pipelines.downsample_layout),
+                &BindGroupEntries::sequential((&mips[3], &mips[4], &mips[5], &mips[6], &mips[7])),
+            ),
+        ];
 
         commands
             .entity(entity)
@@ -281,7 +283,7 @@ pub(super) fn prepare_ssr_trace_textures(
     render_device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
     ssr_pipeline: Res<ScreenSpaceReflectionsPipeline>,
-    pyramid_pipeline: Res<SsrReflectionPyramidPipeline>,
+    pyramid_pipelines: Res<SsrReflectionPyramidPipelines>,
     tile_pipelines: Res<SsrTilePipelines>,
     mut texture_cache: ResMut<TextureCache>,
     views: Query<(
@@ -328,7 +330,7 @@ pub(super) fn prepare_ssr_trace_textures(
                 &render_device,
                 &pipeline_cache,
                 &ssr_pipeline,
-                &pyramid_pipeline,
+                &pyramid_pipelines,
                 &tile_pipelines,
                 &mut texture_cache,
                 size,
@@ -347,7 +349,7 @@ fn create_blur_textures(
     render_device: &RenderDevice,
     pipeline_cache: &PipelineCache,
     ssr_pipeline: &ScreenSpaceReflectionsPipeline,
-    pyramid_pipeline: &SsrReflectionPyramidPipeline,
+    pyramid_pipelines: &SsrReflectionPyramidPipelines,
     tile_pipelines: &SsrTilePipelines,
     texture_cache: &mut TextureCache,
     trace_size: Extent3d,
@@ -367,26 +369,6 @@ fn create_blur_textures(
             ),
         )
     });
-    let pyramid_layout = pipeline_cache.get_bind_group_layout(&pyramid_pipeline.layout);
-    let bind_groups = reflection
-        .mip_views
-        .windows(2)
-        .zip(distance.mip_views.windows(2))
-        .map(|(reflection_mips, distance_mips)| {
-            render_device.create_bind_group(
-                "ssr_reflection_pyramid_bind_group",
-                &pyramid_layout,
-                &BindGroupEntries::sequential((
-                    &reflection_mips[0],
-                    &reflection_mips[1],
-                    &distance_mips[0],
-                    &distance_mips[1],
-                    &ssr_pipeline.color_sampler,
-                )),
-            )
-        })
-        .collect();
-
     let mut create_view = |label, size, format, usage| {
         let descriptor = texture_descriptor(label, size, format, usage);
         texture_cache.get(render_device, descriptor).default_view
@@ -402,19 +384,47 @@ fn create_blur_textures(
                 TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
             )
         });
+
+    let first_layout = pipeline_cache.get_bind_group_layout(&pyramid_pipelines.first_layout);
+    let downsample_layout = pipeline_cache.get_bind_group_layout(&pyramid_pipelines.layout);
+    let bind_groups = reflection
+        .mip_views
+        .windows(2)
+        .zip(distance.mip_views.windows(2))
+        .enumerate()
+        .map(|(index, (reflection_mips, distance_mips))| {
+            let entries = DynamicBindGroupEntries::sequential((
+                &reflection_mips[0],
+                &reflection_mips[1],
+                &distance_mips[0],
+                &distance_mips[1],
+                &ssr_pipeline.color_sampler,
+            ));
+            if index == 0 {
+                render_device.create_bind_group(
+                    "ssr_reflection_pyramid_first_bind_group",
+                    &first_layout,
+                    &entries.extend_sequential((&tile_max,)),
+                )
+            } else {
+                render_device.create_bind_group(
+                    "ssr_reflection_pyramid_bind_group",
+                    &downsample_layout,
+                    &entries,
+                )
+            }
+        })
+        .collect();
+
     let tile_layout = pipeline_cache.get_bind_group_layout(&tile_pipelines.layout);
-    let tile_bind_groups = [
-        (&distance.mip_views[0], &tile_max),
-        (&tile_max, &tile_rows),
-        (&tile_rows, &tile_reach),
-    ]
-    .map(|(source, destination)| {
-        render_device.create_bind_group(
-            "ssr_tile_bind_group",
-            &tile_layout,
-            &BindGroupEntries::sequential((source, destination)),
-        )
-    });
+    let tile_bind_groups =
+        [(&tile_max, &tile_rows), (&tile_rows, &tile_reach)].map(|(source, destination)| {
+            render_device.create_bind_group(
+                "ssr_tile_bind_group",
+                &tile_layout,
+                &BindGroupEntries::sequential((source, destination)),
+            )
+        });
 
     let mut create_blur_view = |label, size| {
         create_view(

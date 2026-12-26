@@ -46,7 +46,7 @@ pub use prepare::{
 
 use pipeline::{
     init_screen_space_reflections_pipeline, init_ssr_depth_pyramid_pipelines,
-    init_ssr_reflection_pyramid_pipeline, init_ssr_tile_pipelines,
+    init_ssr_reflection_pyramid_pipelines, init_ssr_tile_pipelines,
     ScreenSpaceReflectionsBlurPipelineIds, ScreenSpaceReflectionsPass,
     ScreenSpaceReflectionsTracePipelineId,
 };
@@ -314,7 +314,7 @@ impl Plugin for ScreenSpaceReflectionsPlugin {
                 (
                     init_screen_space_reflections_pipeline.after(MeshPipelineSystems),
                     init_ssr_depth_pyramid_pipelines,
-                    init_ssr_reflection_pyramid_pipeline,
+                    init_ssr_reflection_pyramid_pipelines,
                     init_ssr_tile_pipelines,
                 ),
             )

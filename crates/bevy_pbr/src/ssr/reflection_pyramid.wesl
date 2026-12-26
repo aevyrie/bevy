@@ -18,13 +18,30 @@
 //! furthest one. Blending them would give a depth that matches neither, and the blur
 //! would reject the whole texel.
 
-import package::ssr::common::SSR_DEPTH_PRECISION;
+//!
+//! The first level also finds how far the blur of the hits in each tile reaches, for
+//! `tiles.wesl`. Its workgroups cover exactly one tile each.
+
+import package::ssr::common::{SSR_DEPTH_PRECISION, SSR_TILE_SIZE};
 
 @group(0) @binding(0) var reflection_source: texture_2d<f32>;
 @group(0) @binding(1) var reflection_destination: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(2) var distance_source: texture_2d<f32>;
 @group(0) @binding(3) var distance_destination: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var linear_sampler: sampler;
+/// The maximum reach of the hits in each tile, in trace texels, squared.
+@if(FIRST_LEVEL)
+@group(0) @binding(5) var tile_destination: texture_storage_2d<r32float, write>;
+
+/// The bits of the furthest distance to a contact point in the tile. For positive
+/// floats, these sort like the floats themselves.
+@if(FIRST_LEVEL)
+var<workgroup> tile_distance: atomic<u32>;
+
+@if(FIRST_LEVEL)
+const WORKGROUP_SIZE: u32 = u32(SSR_TILE_SIZE) / 2u;
+@if(!FIRST_LEVEL)
+const WORKGROUP_SIZE: u32 = 8u;
 
 /// The least coverage, relative to the most covered texel, at which a texel's depth
 /// is used to tell surfaces apart. Below it, the depth is mostly rounding error.
@@ -46,8 +63,31 @@ struct SourceTexels {
 }
 
 @compute
-@workgroup_size(8, 8, 1)
-fn downsample_reflection(@builtin(global_invocation_id) global_id: vec3<u32>) {
+@workgroup_size(WORKGROUP_SIZE, WORKGROUP_SIZE, 1)
+fn main(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(workgroup_id) workgroup_id: vec3<u32>,
+    @builtin(local_invocation_index) local_index: u32,
+) {
+    downsample_reflection(global_id);
+    @if(FIRST_LEVEL) {
+        // X is the distance to the contact point of the hit object, or 0 for a miss.
+        let first = global_id.xy * 2u;
+        var distance = 0.0;
+        for (var i = 0u; i < 4u; i += 1u) {
+            distance = max(distance, textureLoad(distance_source, first + vec2(i & 1u, i >> 1u), 0).x);
+        }
+        atomicMax(&tile_distance, bitcast<u32>(distance));
+        workgroupBarrier();
+        if (local_index == 0u) {
+            // The reach is 4 times the distance, chosen empirically.
+            let reach = 4.0 * bitcast<f32>(atomicLoad(&tile_distance));
+            textureStore(tile_destination, workgroup_id.xy, vec4(reach * reach, 0.0, 0.0, 0.0));
+        }
+    }
+}
+
+fn downsample_reflection(global_id: vec3<u32>) {
     let destination_size = textureDimensions(reflection_destination);
     if (any(global_id.xy >= destination_size)) {
         return;
